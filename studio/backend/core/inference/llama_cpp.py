@@ -799,20 +799,76 @@ def _is_gpu_device_lost(exc: BaseException) -> bool:
     return any(marker in text for marker in _GPU_DEVICE_LOST_MARKERS)
 
 
-class _SinceEpochCancelEvent:
-    """Request cancel, or an unload since ``epoch``; a past unload stays set until load_model clears it."""
+class _LoadCancelClock(threading.Event):
+    """Keep the legacy Event API and a monotonic, synchronized cancel identity."""
 
-    __slots__ = ("_backend", "_epoch", "_request")
+    def __init__(self):
+        super().__init__()
+        self._cancel_lock = threading.Lock()
+        self._cancel_serial = 0
 
-    def __init__(self, backend, epoch: int, request: Optional[threading.Event]):
-        self._backend = backend
-        self._epoch = epoch
-        self._request = request
+    def set(self):
+        # Every signal counts, even if the raw flag was already set. The handoff
+        # path also calls set(), before it can acquire the backend lifecycle lock.
+        with self._cancel_lock:
+            self._cancel_serial += 1
+            super().set()
+
+    def clear(self):
+        with self._cancel_lock:
+            super().clear()
+
+    def snapshot(self) -> int:
+        with self._cancel_lock:
+            return self._cancel_serial
+
+    def cancelled_since(self, serial: int) -> bool:
+        with self._cancel_lock:
+            return self._cancel_serial != serial
+
+    def clear_if_unchanged(self, serial: int) -> bool:
+        # Never consume a cancellation that arrived after the scope was opened.
+        with self._cancel_lock:
+            if self._cancel_serial != serial:
+                return False
+            super().clear()
+            return True
+
+    def scope(self, request: Optional[threading.Event] = None):
+        if isinstance(request, _LoadCancelScope) and request._clock is self:
+            return request
+        return _LoadCancelScope(self, self.snapshot(), request)
+
+
+@dataclass(frozen = True)
+class _LoadCancelScope:
+    """One admitted load request, including all of its retries; never re-armed."""
+
+    _clock: _LoadCancelClock
+    _serial: int
+    _request: Optional[threading.Event] = None
 
     def is_set(self) -> bool:
-        if self._request is not None and self._request.is_set():
-            return True
-        return self._backend._unload_epoch != self._epoch and self._backend._cancel_event.is_set()
+        return self._clock.cancelled_since(self._serial) or (
+            self._request is not None and self._request.is_set()
+        )
+
+    def clear_stale(self) -> bool:
+        # The independent request event is never cleared here.
+        if self.is_set() or not self._clock.clear_if_unchanged(self._serial):
+            return False
+        return not self.is_set()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        # The raw flag may already be set by a previous unload. Waiting on it
+        # would spin. Poll both cancellation channels, with a bounded interval.
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while not self.is_set():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return self.is_set()
+            time.sleep(0.05 if remaining is None else min(0.05, remaining))
+        return True
 
 
 class _CombinedCancelEvent:
@@ -4496,6 +4552,10 @@ def _retry_failed_auto_tensor_split(load: Callable):
         intent: GgufLoadIntent,
         load_cancel_event: Optional[threading.Event] = None,
     ):
+        # Direct backend callers also get one scope for both tensor and layer attempts.
+        load_cancel_event = self.load_cancel_scope(load_cancel_event)
+        if load_cancel_event.is_set():
+            return False
         self._auto_tensor_launch_key = None
         try:
             loaded = load(self, intent, load_cancel_event = load_cancel_event)
@@ -4503,9 +4563,7 @@ def _retry_failed_auto_tensor_split(load: Callable):
         except Exception as exc:
             loaded, error = False, exc
         key = self._auto_tensor_launch_key
-        cancelled = self._cancel_event.is_set() or bool(
-            load_cancel_event is not None and load_cancel_event.is_set()
-        )
+        cancelled = load_cancel_event.is_set()
         if loaded or key is None or cancelled:
             if error is not None:
                 raise error
@@ -4519,6 +4577,8 @@ def _retry_failed_auto_tensor_split(load: Callable):
             error or "llama-server did not start",
         )
         self._auto_tensor_launch_key = None
+        if load_cancel_event.is_set():
+            return False
         return load(self, intent, load_cancel_event = load_cancel_event)
 
     return wrapped
@@ -11171,7 +11231,7 @@ class LlamaCppBackend:
         # llama-server tee log (see _drain_stdout / _kill_process).
         self._llama_log_fh = None
         self._llama_log_path: Optional[Path] = None
-        self._cancel_event = threading.Event()
+        self._cancel_event = _LoadCancelClock()
         self._api_key: Optional[str] = None
         self._api_key_file: Optional[Path] = None
         self._slot_save_dir: Optional[str] = None
@@ -29728,17 +29788,14 @@ class LlamaCppBackend:
     ) -> bool:
         """Start llama-server from one immutable load intent."""
 
-        def _load_cancelled() -> bool:
-            return self._cancel_event.is_set() or bool(
-                load_cancel_event is not None and load_cancel_event.is_set()
-            )
+        cancel_scope = self.load_cancel_scope(load_cancel_event)
+        download_cancel_event = cancel_scope
 
-        _load_entry_epoch = self._unload_epoch
-        download_cancel_event = (
-            _CombinedCancelEvent(self._cancel_event, load_cancel_event)
-            if load_cancel_event is not None
-            else self._cancel_event
-        )
+        def _load_cancelled() -> bool:
+            return cancel_scope.is_set()
+
+        if _load_cancelled():
+            return False
 
         gguf_path = intent.gguf_path
         mmproj_path = intent.mmproj_path
@@ -29766,8 +29823,7 @@ class LlamaCppBackend:
                     engram_precision,
                     # Only a load with no repo opens gguf_path itself.
                     load_path = None if hf_repo else gguf_path,
-                    # Not download_cancel_event: the clear below has not consumed a prior unload yet.
-                    cancel_event = _SinceEpochCancelEvent(self, _load_entry_epoch, load_cancel_event),
+                    cancel_event = download_cancel_event,
                 )
             if engram_swap is None:
                 # The quant's own table: the same load as naming none, so it dedupes like one.
@@ -29833,6 +29889,9 @@ class LlamaCppBackend:
         # Refuse fast during an in-app binary swap; the flag is set under this lock so loads have drained.
         self._codec_failure.message = None
         with self._serial_load_scope():
+            # The caller may have been cancelled while waiting for serialization.
+            if _load_cancelled():
+                return False
             # Here, not at the spawn: the duplicate-adoption phase below kills whatever is loaded.
             with self._spawn_lock:
                 _stale_load = self._spawn_is_stale()
@@ -29936,6 +29995,8 @@ class LlamaCppBackend:
             # Armed before the duplicate check so a racing save sees the pending value.
             self._vram_fraction_pending = _vram_frac
             # _vram_fraction_launched is committed at the launch site, not here.
+            if _load_cancelled():
+                return False
             if self.adopt_load_intent_if_matched(intent):
                 logger.info(
                     f"load_model: backend already in target state for "
@@ -29955,12 +30016,14 @@ class LlamaCppBackend:
                     )
                     if not applied_audio:
                         return False
-                if not self._healthy:
+                if not self._healthy or _load_cancelled():
                     return False
                 return True
 
             # Stays armed until spawn: a reload prompt beats sizing against a replaced budget.
-            self._cancel_event.clear()
+            if not cancel_scope.clear_stale():
+                logger.info("Load cancelled before clearing prior unload state")
+                return False
             # Per attempt: a guard before the first health wait would see the old cancellation.
             self._health_wait_cancelled = False
             if _load_cancelled():
@@ -43645,9 +43708,11 @@ class LlamaCppBackend:
             return None
         return LlamaCppBackend._zero_offload_keeps_gpu_visible(spawn_cmd, env)
 
+    def load_cancel_scope(self, request: Optional[threading.Event] = None) -> _LoadCancelScope:
+        return self._cancel_event.scope(request)
+
     def load_cancelled(self) -> bool:
-        """True if a load was cancelled (e.g. via unload/_cancel_event) and not yet consumed by the
-        next load_model, so the tensor->layer fallback will not restart it."""
+        """Legacy raw backend flag; request attribution must use load_cancel_scope()."""
         return self._cancel_event.is_set()
 
     @_invalidates_gpu_memory("llama.cpp unload")
