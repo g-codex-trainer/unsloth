@@ -21166,12 +21166,6 @@ def _restore_alias_if_failed_load_left_the_prior_model(
     backend._openai_advertised_id = prior_alias
 
 
-def _gguf_load_cancelled(llama_backend, load_cancel_event: Optional[threading.Event]) -> bool:
-    return llama_backend.load_cancelled() or bool(
-        load_cancel_event is not None and load_cancel_event.is_set()
-    )
-
-
 async def _run_gguf_load_attempt(
     llama_backend,
     intent,
@@ -22470,6 +22464,9 @@ async def _load_model_impl(
                 raise RuntimeError("GGUF load intent was not resolved")
             load_intent = gguf_intent
             codec_failures: list[str] = []
+            # Open after intentional teardown, before dispatching the first attempt.
+            # Carry the same cancellation identity through both retry layers.
+            gguf_cancel_scope = llama_backend.load_cancel_scope(load_cancel_event)
 
             # Run a single load attempt with the given tensor flag + extras.
             async def _attempt_gguf_load(
@@ -22489,7 +22486,7 @@ async def _load_model_impl(
                 return await _run_gguf_load_attempt(
                     llama_backend,
                     attempt,
-                    load_cancel_event,
+                    gguf_cancel_scope,
                     codec_failures,
                 )
 
@@ -22500,7 +22497,7 @@ async def _load_model_impl(
                     requested_tensor = request.tensor_parallel,
                     extra_args = extra_llama_args,
                     label = config.identifier,
-                    cancelled = lambda: _gguf_load_cancelled(llama_backend, load_cancel_event),
+                    cancelled = gguf_cancel_scope.is_set,
                 )
             except Exception:
                 # A GGUF load can raise before killing the old server; restore the preview marker.
@@ -22510,7 +22507,7 @@ async def _load_model_impl(
             if not success:
                 _restore_marker_if_prior_preview_still_resident()
                 # A cancelled load is not a failed one; don't build a 500.
-                if _gguf_load_cancelled(llama_backend, load_cancel_event):
+                if gguf_cancel_scope.is_set():
                     raise HTTPException(status_code = 409, detail = "Model load cancelled")
                 raise HTTPException(
                     status_code = 500,
